@@ -3,6 +3,7 @@
 #include "LunaEncrypt.h"
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <time.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
@@ -832,6 +833,459 @@ LUNA_API int LUNA_process_bytes(
 
     return 0;
 }
+
+/* =========================================================================
+ * 7. PASSWORD-TO-KEY DERIVATION FUNCTION (LUNA_derive_key)
+ * ========================================================================= */
+
+ LUNA_API int LUNA_derive_key(
+     const char* password,
+     const uint8_t* salt,
+     size_t salt_len,
+     uint32_t iterations,
+     char* out_key,
+     size_t out_key_len
+ ) {
+     if (!password || !out_key || strlen(password) == 0 || out_key_len == 0) return -1;
+     if (iterations == 0) iterations = 1;
+
+     char init_salt[LUNA_SALT_LEN];
+     for (int i = 0; i < LUNA_SALT_LEN; i++) {
+         init_salt[i] = (salt && salt_len > 0)
+             ? (char)(ASCII_MIN + (salt[i % salt_len] % ASCII_RANGE))
+             : (char)(ASCII_MIN + ((i * 19 + 7) % ASCII_RANGE));
+     }
+
+     LunaFixedChaos16 kdf_state;
+     init_luna_fixed16(&kdf_state, password, init_salt);
+
+     /* Absorb full salt buffer into all 16 ARX lanes */
+     if (salt && salt_len > 0) {
+         for (size_t i = 0; i < salt_len; i++) {
+             int lane = (int)(i % NUM_VARS);
+             kdf_state.arx[lane] ^= ((uint64_t)salt[i] + (i * 131ULL)) * 1099511628211ULL;
+             (void)step_monster_fixed16(&kdf_state);
+         }
+     }
+
+     /* Key-stretching work loop */
+     for (uint32_t iter = 0; iter < iterations; iter++) {
+         uint64_t r = step_monster_fixed16(&kdf_state);
+         int lane = (int)(iter % NUM_VARS);
+         kdf_state.arx[lane] ^= rotl64(r + iter, (int)(iter % 61) + 1);
+     }
+
+     /* Squeeze printable derived key characters */
+     for (size_t i = 0; i < out_key_len; i++) {
+         uint64_t r = step_monster_fixed16(&kdf_state);
+         out_key[i] = (char)(ASCII_MIN + (r % ASCII_RANGE));
+     }
+     out_key[out_key_len] = '\0';
+
+     return 0;
+ }
+
+ /* =========================================================================
+  * 8. AEAD WITH ASSOCIATED DATA (LUNA_process_aead)
+  * ========================================================================= */
+
+ static void compute_aead_tag(
+     const char* key,
+     const char salt[LUNA_SALT_LEN],
+     const uint8_t* ad,
+     size_t ad_len,
+     const uint8_t* payload,
+     size_t payload_len,
+     char tag_out[LUNA_TAG_LEN]
+ ) {
+     LunaFixedChaos16 mac_state;
+     init_luna_fixed16(&mac_state, key, salt);
+     for (int i = 0; i < NUM_VARS; i++) {
+         mac_state.arx[i] ^= 0xA24BAED4963EE407ULL + (uint64_t)i * 0x517CC1B727220A95ULL;
+     }
+
+     /* 1. Absorb Associated Data (unencrypted metadata) */
+     if (ad && ad_len > 0) {
+         for (size_t i = 0; i < ad_len; i++) {
+             int lane = (int)(i % NUM_VARS);
+             mac_state.arx[lane] ^= ((uint64_t)ad[i] + (i * 29ULL)) * 1099511628211ULL;
+             (void)step_monster_fixed16(&mac_state);
+         }
+     }
+     mac_state.arx[0] ^= (uint64_t)ad_len * 0xBF58476D1CE4E5B9ULL;
+     (void)step_monster_fixed16(&mac_state);
+
+     /* 2. Absorb Encrypted Payload */
+     for (size_t i = 0; i < payload_len; i++) {
+         int lane = (int)(i % NUM_VARS);
+         mac_state.arx[lane] ^= ((uint64_t)payload[i] + (i * 31ULL)) * 1099511628211ULL;
+         (void)step_monster_fixed16(&mac_state);
+     }
+     mac_state.arx[1] ^= (uint64_t)payload_len * 0x94D049BB133111EBULL;
+
+     /* 3. Final squeeze rounds */
+     (void)step_monster_fixed16(&mac_state);
+     (void)step_monster_fixed16(&mac_state);
+
+     for (int i = 0; i < LUNA_TAG_LEN; i++) {
+         uint64_t r = step_monster_fixed16(&mac_state);
+         tag_out[i] = (char)(ASCII_MIN + (r % ASCII_RANGE));
+     }
+ }
+
+ LUNA_API int LUNA_process_aead(
+     const uint8_t* input,
+     size_t in_len,
+     const uint8_t* ad,
+     size_t ad_len,
+     const char* key,
+     uint8_t* output,
+     size_t out_capacity,
+     size_t* out_len,
+     int decrypt
+ ) {
+     if (!input || !key || !output || !out_len || strlen(key) == 0) return -1;
+
+     char salt[LUNA_SALT_LEN];
+     uint8_t* payload_ptr = NULL;
+     size_t payload_len = 0;
+
+     if (!decrypt) {
+         size_t pad_len = LUNA_BLOCK_PAD - (in_len % LUNA_BLOCK_PAD);
+         payload_len = in_len + pad_len;
+         size_t total_out = LUNA_SALT_LEN + payload_len + LUNA_TAG_LEN;
+         if (out_capacity < total_out) return -2;
+
+         generate_random_salt(salt);
+         memcpy(output, salt, LUNA_SALT_LEN);
+         memcpy(output + LUNA_SALT_LEN, input, in_len);
+         memset(output + LUNA_SALT_LEN + in_len, (uint8_t)pad_len, pad_len);
+
+         payload_ptr = output + LUNA_SALT_LEN;
+         *out_len = total_out;
+     }
+     else {
+         if (in_len < LUNA_OVERHEAD) return -3;
+         payload_len = in_len - (LUNA_SALT_LEN + LUNA_TAG_LEN);
+         if ((payload_len % LUNA_BLOCK_PAD) != 0) return -3;
+         if (out_capacity < payload_len) return -2;
+
+         memcpy(salt, input, LUNA_SALT_LEN);
+         const uint8_t* enc_payload = input + LUNA_SALT_LEN;
+         const char* received_tag = (const char*)(input + LUNA_SALT_LEN + payload_len);
+
+         char expected_tag[LUNA_TAG_LEN];
+         compute_aead_tag(key, salt, ad, ad_len, enc_payload, payload_len, expected_tag);
+         if (!constant_time_compare(received_tag, expected_tag, LUNA_TAG_LEN)) {
+             *out_len = 0;
+             return -4; /* TAMPER DETECTED in ciphertext OR associated data! */
+         }
+
+         memcpy(output, enc_payload, payload_len);
+         payload_ptr = output;
+     }
+
+     LunaFixedChaos16 state;
+     init_luna_fixed16(&state, key, salt);
+
+     size_t pos = 0;
+     while (pos < payload_len) {
+         uint64_t rng_val = step_monster_fixed16(&state);
+         uint32_t selector = (uint32_t)(rng_val % 24);
+
+         size_t chunk_len = (size_t)((rng_val >> 16) % 9) + 3;
+         if (pos + chunk_len > payload_len) {
+             chunk_len = payload_len - pos;
+         }
+
+         if (!decrypt) {
+             apply_binary_mode24(&payload_ptr[pos], chunk_len, selector, rng_val, 0);
+             inject_ciphertext_feedback(&state, (const char*)&payload_ptr[pos], chunk_len);
+         }
+         else {
+             uint8_t cipher_copy[32];
+             memcpy(cipher_copy, &payload_ptr[pos], chunk_len);
+
+             apply_binary_mode24(&payload_ptr[pos], chunk_len, selector, rng_val, 1);
+             inject_ciphertext_feedback(&state, (const char*)cipher_copy, chunk_len);
+         }
+
+         pos += chunk_len;
+     }
+
+     if (!decrypt) {
+         char tag[LUNA_TAG_LEN];
+         compute_aead_tag(key, salt, ad, ad_len, payload_ptr, payload_len, tag);
+         memcpy(output + LUNA_SALT_LEN + payload_len, tag, LUNA_TAG_LEN);
+     }
+     else {
+         uint8_t pad_len = output[payload_len - 1];
+         if (pad_len == 0 || pad_len > LUNA_BLOCK_PAD || pad_len > payload_len) {
+             *out_len = 0;
+             return -4;
+         }
+         for (size_t p = 0; p < pad_len; p++) {
+             if (output[payload_len - 1 - p] != pad_len) {
+                 *out_len = 0;
+                 return -4;
+             }
+         }
+         *out_len = payload_len - pad_len;
+     }
+
+     return 0;
+ }
+
+ /* =========================================================================
+  * 9. CHUNKED STREAMING API (FOR MULTI-GIGABYTE FILES)
+  * ========================================================================= */
+
+ struct LunaStreamCtx {
+     LunaFixedChaos16 cipher_state;
+     LunaFixedChaos16 mac_state;
+     uint8_t          carry_buf[LUNA_BLOCK_PAD];
+     size_t           carry_len;
+     uint64_t         total_payload_bytes;
+     int              decrypt;
+     int              initialized;
+ };
+
+ LUNA_API LunaStreamCtx* LUNA_stream_create(void) {
+     return (LunaStreamCtx*)calloc(1, sizeof(LunaStreamCtx));
+ }
+
+ LUNA_API void LUNA_stream_destroy(LunaStreamCtx* ctx) {
+     if (ctx) {
+         /* Wipe sensitive key states from RAM before freeing */
+         volatile uint8_t* p = (volatile uint8_t*)ctx;
+         for (size_t i = 0; i < sizeof(LunaStreamCtx); i++) p[i] = 0;
+         free(ctx);
+     }
+ }
+
+ /* Internal helper: processes one full 32-byte aligned block in stream mode */
+ static void stream_process_block32(LunaStreamCtx* ctx, uint8_t block[LUNA_BLOCK_PAD]) {
+     if (!ctx->decrypt) {
+         size_t pos = 0;
+         while (pos < LUNA_BLOCK_PAD) {
+             uint64_t rng_val = step_monster_fixed16(&ctx->cipher_state);
+             uint32_t selector = (uint32_t)(rng_val % 24);
+             size_t chunk_len = (size_t)((rng_val >> 16) % 9) + 3;
+             if (pos + chunk_len > LUNA_BLOCK_PAD) chunk_len = LUNA_BLOCK_PAD - pos;
+
+             apply_binary_mode24(&block[pos], chunk_len, selector, rng_val, 0);
+             inject_ciphertext_feedback(&ctx->cipher_state, (const char*)&block[pos], chunk_len);
+             pos += chunk_len;
+         }
+         /* Absorb encrypted block into running MAC sponge */
+         for (size_t i = 0; i < LUNA_BLOCK_PAD; i++) {
+             int lane = (int)(i % NUM_VARS);
+             ctx->mac_state.arx[lane] ^= ((uint64_t)block[i] + ((ctx->total_payload_bytes + i) * 31ULL)) * 1099511628211ULL;
+             (void)step_monster_fixed16(&ctx->mac_state);
+         }
+     }
+     else {
+         /* Absorb encrypted block into running MAC sponge BEFORE decrypting */
+         for (size_t i = 0; i < LUNA_BLOCK_PAD; i++) {
+             int lane = (int)(i % NUM_VARS);
+             ctx->mac_state.arx[lane] ^= ((uint64_t)block[i] + ((ctx->total_payload_bytes + i) * 31ULL)) * 1099511628211ULL;
+             (void)step_monster_fixed16(&ctx->mac_state);
+         }
+         size_t pos = 0;
+         while (pos < LUNA_BLOCK_PAD) {
+             uint64_t rng_val = step_monster_fixed16(&ctx->cipher_state);
+             uint32_t selector = (uint32_t)(rng_val % 24);
+             size_t chunk_len = (size_t)((rng_val >> 16) % 9) + 3;
+             if (pos + chunk_len > LUNA_BLOCK_PAD) chunk_len = LUNA_BLOCK_PAD - pos;
+
+             uint8_t cipher_copy[32];
+             memcpy(cipher_copy, &block[pos], chunk_len);
+
+             apply_binary_mode24(&block[pos], chunk_len, selector, rng_val, 1);
+             inject_ciphertext_feedback(&ctx->cipher_state, (const char*)cipher_copy, chunk_len);
+             pos += chunk_len;
+         }
+     }
+     ctx->total_payload_bytes += LUNA_BLOCK_PAD;
+ }
+
+ LUNA_API int LUNA_stream_init(
+     LunaStreamCtx* ctx,
+     const char* key,
+     const uint8_t* ad,
+     size_t ad_len,
+     uint8_t* salt_io,
+     int decrypt
+ ) {
+     if (!ctx || !key || !salt_io || strlen(key) == 0) return -1;
+
+     char salt[LUNA_SALT_LEN];
+     if (!decrypt) {
+         generate_random_salt(salt);
+         memcpy(salt_io, salt, LUNA_SALT_LEN);
+     }
+     else {
+         memcpy(salt, salt_io, LUNA_SALT_LEN);
+     }
+
+     init_luna_fixed16(&ctx->cipher_state, key, salt);
+     init_luna_fixed16(&ctx->mac_state, key, salt);
+     for (int i = 0; i < NUM_VARS; i++) {
+         ctx->mac_state.arx[i] ^= 0xA24BAED4963EE407ULL + (uint64_t)i * 0x517CC1B727220A95ULL;
+     }
+
+     if (ad && ad_len > 0) {
+         for (size_t i = 0; i < ad_len; i++) {
+             int lane = (int)(i % NUM_VARS);
+             ctx->mac_state.arx[lane] ^= ((uint64_t)ad[i] + (i * 29ULL)) * 1099511628211ULL;
+             (void)step_monster_fixed16(&ctx->mac_state);
+         }
+     }
+     ctx->mac_state.arx[0] ^= (uint64_t)ad_len * 0xBF58476D1CE4E5B9ULL;
+     (void)step_monster_fixed16(&ctx->mac_state);
+
+     ctx->carry_len = 0;
+     ctx->total_payload_bytes = 0;
+     ctx->decrypt = decrypt ? 1 : 0;
+     ctx->initialized = 1;
+     return 0;
+ }
+
+ LUNA_API int LUNA_stream_update(
+     LunaStreamCtx* ctx,
+     const uint8_t* in_buf,
+     size_t in_len,
+     uint8_t* out_buf,
+     size_t out_capacity,
+     size_t* out_written
+ ) {
+     if (!ctx || !ctx->initialized || !out_written) return -1;
+     *out_written = 0;
+     if (in_len == 0 || !in_buf) return 0;
+
+     /* On decrypt, always hold back the final 32 bytes in carry_buf so LUNA_stream_final can unpad */
+     size_t total_avail = ctx->carry_len + in_len;
+     size_t bytes_to_emit = 0;
+
+     if (!ctx->decrypt) {
+         bytes_to_emit = (total_avail / LUNA_BLOCK_PAD) * LUNA_BLOCK_PAD;
+     }
+     else {
+         if (total_avail > LUNA_BLOCK_PAD) {
+             size_t blocks = (total_avail - 1) / LUNA_BLOCK_PAD;
+             bytes_to_emit = blocks * LUNA_BLOCK_PAD;
+         }
+     }
+
+     if (out_capacity < bytes_to_emit) return -2;
+
+     size_t in_offset = 0;
+     size_t out_offset = 0;
+
+     while (out_offset < bytes_to_emit) {
+         uint8_t block[LUNA_BLOCK_PAD];
+         size_t need = LUNA_BLOCK_PAD - ctx->carry_len;
+
+         if (ctx->carry_len > 0) {
+             memcpy(block, ctx->carry_buf, ctx->carry_len);
+             ctx->carry_len = 0;
+         }
+         memcpy(block + (LUNA_BLOCK_PAD - need), in_buf + in_offset, need);
+         in_offset += need;
+
+         stream_process_block32(ctx, block);
+         memcpy(out_buf + out_offset, block, LUNA_BLOCK_PAD);
+         out_offset += LUNA_BLOCK_PAD;
+     }
+
+     size_t rem = in_len - in_offset;
+     if (rem > 0) {
+         memcpy(ctx->carry_buf + ctx->carry_len, in_buf + in_offset, rem);
+         ctx->carry_len += rem;
+     }
+
+     *out_written = out_offset;
+     return 0;
+ }
+
+ LUNA_API int LUNA_stream_final(
+     LunaStreamCtx* ctx,
+     const uint8_t* tag_in,
+     uint8_t* out_buf,
+     size_t out_capacity,
+     size_t* out_written
+ ) {
+     if (!ctx || !ctx->initialized || !out_buf || !out_written) return -1;
+     *out_written = 0;
+
+     if (!ctx->decrypt) {
+         if (out_capacity < LUNA_BLOCK_PAD + LUNA_TAG_LEN) return -2;
+
+         uint8_t pad_len = (uint8_t)(LUNA_BLOCK_PAD - ctx->carry_len); /* 1..32 */
+         uint8_t final_block[LUNA_BLOCK_PAD];
+         if (ctx->carry_len > 0) memcpy(final_block, ctx->carry_buf, ctx->carry_len);
+         memset(final_block + ctx->carry_len, pad_len, pad_len);
+
+         stream_process_block32(ctx, final_block);
+
+         /* Finalize MAC tag */
+         ctx->mac_state.arx[1] ^= ctx->total_payload_bytes * 0x94D049BB133111EBULL;
+         (void)step_monster_fixed16(&ctx->mac_state);
+         (void)step_monster_fixed16(&ctx->mac_state);
+
+         char tag[LUNA_TAG_LEN];
+         for (int i = 0; i < LUNA_TAG_LEN; i++) {
+             uint64_t r = step_monster_fixed16(&ctx->mac_state);
+             tag[i] = (char)(ASCII_MIN + (r % ASCII_RANGE));
+         }
+
+         memcpy(out_buf, final_block, LUNA_BLOCK_PAD);
+         memcpy(out_buf + LUNA_BLOCK_PAD, tag, LUNA_TAG_LEN);
+         *out_written = LUNA_BLOCK_PAD + LUNA_TAG_LEN;
+     }
+     else {
+         if (!tag_in || ctx->carry_len != LUNA_BLOCK_PAD) return -3;
+         if (out_capacity < LUNA_BLOCK_PAD) return -2;
+
+         uint8_t final_block[LUNA_BLOCK_PAD];
+         memcpy(final_block, ctx->carry_buf, LUNA_BLOCK_PAD);
+         stream_process_block32(ctx, final_block);
+
+         ctx->mac_state.arx[1] ^= ctx->total_payload_bytes * 0x94D049BB133111EBULL;
+         (void)step_monster_fixed16(&ctx->mac_state);
+         (void)step_monster_fixed16(&ctx->mac_state);
+
+         char expected_tag[LUNA_TAG_LEN];
+         for (int i = 0; i < LUNA_TAG_LEN; i++) {
+             uint64_t r = step_monster_fixed16(&ctx->mac_state);
+             expected_tag[i] = (char)(ASCII_MIN + (r % ASCII_RANGE));
+         }
+
+         if (!constant_time_compare((const char*)tag_in, expected_tag, LUNA_TAG_LEN)) {
+             ctx->initialized = 0;
+             return -4; /* TAMPER DETECTED! */
+         }
+
+         uint8_t pad_len = final_block[LUNA_BLOCK_PAD - 1];
+         if (pad_len == 0 || pad_len > LUNA_BLOCK_PAD) {
+             ctx->initialized = 0;
+             return -4;
+         }
+         for (size_t p = 0; p < pad_len; p++) {
+             if (final_block[LUNA_BLOCK_PAD - 1 - p] != pad_len) {
+                 ctx->initialized = 0;
+                 return -4;
+             }
+         }
+
+         size_t unpadded = LUNA_BLOCK_PAD - pad_len;
+         if (unpadded > 0) memcpy(out_buf, final_block, unpadded);
+         *out_written = unpadded;
+     }
+
+     ctx->initialized = 0;
+     return 0;
+ }
 
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
