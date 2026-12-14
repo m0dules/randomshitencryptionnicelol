@@ -20,9 +20,9 @@ extern "C" {
 #endif
 
 #define LUNA_SALT_LEN  16
-#define LUNA_TAG_LEN   12
+#define LUNA_TAG_LEN   20
 #define LUNA_BLOCK_PAD 32
-#define LUNA_OVERHEAD  (LUNA_SALT_LEN + LUNA_TAG_LEN + LUNA_BLOCK_PAD) /* 60 bytes max */
+#define LUNA_OVERHEAD  (LUNA_SALT_LEN + LUNA_TAG_LEN + LUNA_BLOCK_PAD) /* 68 bytes max */
 
     LUNA_API int LUNA_process_text(
         const char* input,
@@ -57,11 +57,6 @@ extern "C" {
         size_t out_key_len
     );
 
-    /**
-     * 2. Authenticated Encryption with Associated Data (AEAD):
-     * Encrypts `input` while authenticating both `input` and unencrypted `ad`
-     * (e.g. filename, timestamp, packet header) inside the 12-byte MAC tag.
-     */
     LUNA_API int LUNA_process_aead(
         const uint8_t* input,
         size_t in_len,
@@ -74,19 +69,11 @@ extern "C" {
         int decrypt
     );
 
-    /**
-     * 3. Chunked Streaming API (for large files without loading all into RAM):
-     * Allocate a context with LUNA_stream_create(), feed arbitrary chunks with
-     * LUNA_stream_update(), finalize padding & MAC tag with LUNA_stream_final(),
-     * and free with LUNA_stream_destroy().
-     */
     typedef struct LunaStreamCtx LunaStreamCtx;
 
     LUNA_API LunaStreamCtx* LUNA_stream_create(void);
     LUNA_API void LUNA_stream_destroy(LunaStreamCtx* ctx);
 
-    /* On encrypt: writes 16-byte salt header to `header_out` (must be >= 16 bytes).
-     * On decrypt: reads 16-byte salt header from `header_in` (must be >= 16 bytes). */
     LUNA_API int LUNA_stream_init(
         LunaStreamCtx* ctx,
         const char* key,
@@ -96,7 +83,6 @@ extern "C" {
         int decrypt
     );
 
-    /* Feed any number of bytes. `out_buf` must be at least `in_len + 32` bytes. */
     LUNA_API int LUNA_stream_update(
         LunaStreamCtx* ctx,
         const uint8_t* in_buf,
@@ -106,9 +92,6 @@ extern "C" {
         size_t* out_written
     );
 
-    /* On encrypt: writes final padded block + 12-byte MAC tag (`out_buf` >= 44 bytes).
-     * On decrypt: `tag_in` must point to the trailing 12-byte MAC tag from the file;
-     * writes final unpadded bytes (`out_buf` >= 32 bytes) and returns -4 if tampered. */
     LUNA_API int LUNA_stream_final(
         LunaStreamCtx* ctx,
         const uint8_t* tag_in,
@@ -117,6 +100,145 @@ extern "C" {
         size_t* out_written
     );
 
+    LUNA_API void LUNA_secure_zero(void* ptr, size_t len);
+
+    LUNA_API int LUNA_hash(
+        const uint8_t* input,
+        size_t in_len,
+        uint8_t* digest_out,
+        size_t out_len,
+        char* hex_out
+    );
+
+    LUNA_API int LUNA_ratchet_key(
+        const char* current_key,
+        char* next_key_out,
+        char* message_key_out,
+        size_t key_len
+    );
+
+    LUNA_API int LUNA_encrypt_multi(
+        const uint8_t* input,
+        size_t in_len,
+        const char* const* recipient_keys,
+        size_t num_recipients,
+        uint8_t* output,
+        size_t out_capacity,
+        size_t* out_len
+    );
+
+    LUNA_API int LUNA_decrypt_multi(
+        const uint8_t* input,
+        size_t in_len,
+        const char* recipient_key,
+        uint8_t* output,
+        size_t out_capacity,
+        size_t* out_len
+    );
+
+    LUNA_API int LUNA_split_key(
+        const uint8_t* secret,
+        size_t secret_len,
+        uint8_t threshold,
+        uint8_t total_shares,
+        uint8_t** shares_out,
+        size_t share_capacity
+    );
+
+    LUNA_API int LUNA_combine_key(
+        const uint8_t* const* shares_in,
+        size_t num_shares,
+        size_t secret_len,
+        uint8_t* secret_out
+    );
+
+    LUNA_API int LUNA_derive_key_memhard(
+        const char* password,
+        const uint8_t* salt,
+        size_t salt_len,
+        uint32_t memory_kb,
+        uint32_t passes,
+        char* out_key,
+        size_t out_key_len
+    );
+
+    LUNA_API int32_t LUNA_totp_generate(
+        const char* secret_key,
+        uint64_t unix_timestamp,
+        int digits
+    );
+
+    LUNA_API int LUNA_totp_verify(
+        const char* secret_key,
+        uint64_t unix_timestamp,
+        int32_t code,
+        int digits,
+        int window_steps
+    );
+
+    LUNA_API int LUNA_fpe_process(
+        const char* input,
+        const char* key,
+        char* output,
+        size_t out_size,
+        int alnum_mode,
+        int decrypt
+    );
+
+    LUNA_API int LUNA_prove_key(
+        const char* secret_key,
+        const uint8_t* challenge,
+        size_t challenge_len,
+        const char* context,
+        uint8_t proof_out[32]
+    );
+
+    LUNA_API int LUNA_verify_key_proof(
+        const char* secret_key,
+        const uint8_t* challenge,
+        size_t challenge_len,
+        const char* context,
+        const uint8_t proof_in[32]
+    );
+
+    LUNA_API int LUNA_entropy_to_mnemonic(
+        const uint8_t* entropy,
+        size_t entropy_len,
+        char* mnemonic_out,
+        size_t out_size
+    );
+
+    LUNA_API int LUNA_mnemonic_to_entropy(
+        const char* mnemonic,
+        uint8_t* entropy_out,
+        size_t out_capacity,
+        size_t* entropy_len_out
+    );
+
+#define LUNA_SIG_PUBKEY_LEN  32
+#define LUNA_SIG_PRIVKEY_LEN 2048
+#define LUNA_SIG_RAND_LEN    16
+#define LUNA_SIGNATURE_LEN   (2048 + LUNA_SIG_RAND_LEN)
+
+    LUNA_API int LUNA_sign_keygen(
+        const char* seed_key,
+        uint8_t public_key_out[LUNA_SIG_PUBKEY_LEN],
+        uint8_t private_key_out[LUNA_SIG_PRIVKEY_LEN]
+    );
+
+    LUNA_API int LUNA_sign_message(
+        const uint8_t* message,
+        size_t msg_len,
+        const uint8_t private_key[LUNA_SIG_PRIVKEY_LEN],
+        uint8_t signature_out[LUNA_SIGNATURE_LEN]
+    );
+
+    LUNA_API int LUNA_verify_signature(
+        const uint8_t* message,
+        size_t msg_len,
+        const uint8_t signature[LUNA_SIGNATURE_LEN],
+        const uint8_t public_key[LUNA_SIG_PUBKEY_LEN]
+    );
 
 #ifdef __cplusplus
 }
